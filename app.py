@@ -1,170 +1,139 @@
-from flask import Flask, send_file, make_response, jsonify
+from flask import Flask, make_response
 from flask import request
 from flask import render_template
 import requests
-import json
 import datetime
-from datetime import  timedelta
+from datetime import timedelta
 from icalendar import Calendar, Event, Timezone
 from pytz import UTC
-import pytz
 from flask_bootstrap import Bootstrap
 from dateutil import parser
 
-from objects import Activity, Facility
+from objects import Activity
 
 
+_BASE_URL = "https://birminghamleisure.legendonlineservices.co.uk/birmingham_comm_rg_home"
+_TIMEOUT = 10
+_session = requests.Session()
 locationscache = {}
 
+
 def default_arg(arg, default):
-    if arg:
-        if arg[0] != '':
-            arg = int(arg[0])
-        else:
-            arg = default
-    else:
-        arg = default
-    return arg
+    if arg and arg[0] != '':
+        return int(arg[0])
+    return default
 
 
 def get_events(facility, activity, days=30):
-    url = 'https://birminghamleisure.legendonlineservices.co.uk/birmingham_comm_rg_home/Timetable/GetClassTimeTable'
-    headers = { 'Content-Type': 'application/json' }
+    days = min(max(int(days), 1), 90)
+    url = f"{_BASE_URL}/Timetable/GetClassTimeTable"
     payload = {
-    'ResourceSubTypeIdList': activity,
-    'FacilityLocationIdList': facility,
-    'DateFrom': datetime.datetime.now().replace(hour=0,minute=0,second=0,microsecond=0).astimezone().isoformat(),
-    'DateTo': (datetime.datetime.now().replace(hour=0,minute=0,second=0,microsecond=0) + timedelta(days=days+1)).astimezone().isoformat()
+        'ResourceSubTypeIdList': activity,
+        'FacilityLocationIdList': facility,
+        'DateFrom': datetime.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).astimezone().isoformat(),
+        'DateTo': (datetime.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=days + 1)).astimezone().isoformat(),
     }
-    #print(payload)
-    json_payload = json.dumps(payload)
-    activities = []
-    response = requests.post(url, headers=headers, data=json_payload)
-    for a in response.json()['Results']:
-        act = Activity(a['title'], a['start'], a['end'], a['FacilityName'], facility, a['AvailableSlots'], a['Capacity'] )
-        activities.append(act)
-    return activities
+    response = _session.post(url, json=payload, timeout=_TIMEOUT)
+    response.raise_for_status()
+    return [
+        Activity(a['title'], a['start'], a['end'], a['FacilityName'], facility, a['AvailableSlots'], a['Capacity'])
+        for a in response.json()['Results']
+    ]
 
 
 def get_locations():
-    url = "https://birminghamleisure.legendonlineservices.co.uk/birmingham_comm_rg_home/filteredlocationhierarchy"
-    headers = { 'Content-Type': 'application/json' }
-    response = requests.get(url, headers=headers)
-    resp = response.json()
-    # print(resp)
-    # print("======")
-    return resp
+    url = f"{_BASE_URL}/filteredlocationhierarchy"
+    response = _session.get(url, timeout=_TIMEOUT)
+    response.raise_for_status()
+    return response.json()
+
 
 def get_location_name(id):
     global locationscache
+    id = int(id)
     if id in locationscache:
-        #print(id)
         return locationscache[id]
-    else:
-        raw = get_locations()
-        locations = {}
-        for r in raw:
-            group = r['Name']
-            if len(r['Children']) > 0:
-                for c in r['Children']:
-                    locations[c['Id']] = { "name" : c['Name'], "group" : group}
-        
-        look = int(id)
-        locationscache = locations
-        # print("++++++++++++++++++++++++++++++++++++++++++++++++++++++++++")
-        # print(locations)
-        # print("++++++++++++++++++++++++++++++++++++++++++++++++++++++++++")
-        return locations[look]
+    raw = get_locations()
+    locations = {}
+    for r in raw:
+        group = r['Name']
+        for c in r.get('Children', []):
+            locations[c['Id']] = {"name": c['Name'], "group": group}
+    locationscache = locations
+    return locations[id]
 
-def get_activities():
-    return
 
-def clean_location(location,facility):
-    return location.replace(f"{facility} - ","")
+def clean_location(location, facility):
+    return location.replace(f"{facility} - ", "")
+
 
 def create_app():
-  app = Flask("app")
-  Bootstrap(app)
-
-  return app
+    app = Flask("app")
+    Bootstrap(app)
+    return app
 
 
 app = create_app()
 
+
 @app.template_filter()
 def format_datetime(value, format='medium'):
-    if format == 'full':
-        format="%a %-d %b %-H:%M"
-    elif format == 'medium':
-        format="%a %-d %b %-H:%M"
-    timestamp = datetime.datetime.strftime(parser.parse(value), format)
-    return timestamp.format(format)
+    return parser.parse(value).strftime("%a %-d %b %-H:%M")
+
 
 @app.template_filter()
 def name_cleaner(value):
-    value = value.replace("_"," ")
-    value = value.replace(" RG","")
-    return value
+    return value.replace("_", " ").replace(" RG", "")
+
 
 @app.route("/")
 def index():
-    url = "https://birminghamleisure.legendonlineservices.co.uk/birmingham_comm_rg_home/filteredlocationhierarchy"
-    headers = { 'Content-Type': 'application/json' }
-    response = requests.get(url, headers=headers)
-    return render_template('home.html', sites = response.json())
+    return render_template('home.html', sites=get_locations())
 
 
-@app.route('/facility/<id>')
+@app.route('/facility/<int:id>')
 def facility(id):
-    url = f"https://birminghamleisure.legendonlineservices.co.uk/birmingham_comm_rg_home/Bookings/ActivitySubTypes?LocationIds={id}&ReturnAll=true&ResourceSubTypeCategoryId="
-    headers = { 'Content-Type': 'application/json' }
-    response = requests.get(url, headers=headers)
+    url = f"{_BASE_URL}/Bookings/ActivitySubTypes?LocationIds={id}&ReturnAll=true&ResourceSubTypeCategoryId="
+    response = _session.get(url, timeout=_TIMEOUT)
+    response.raise_for_status()
     return render_template('facility.html', data=response.json(), facility=id, facilityname=get_location_name(id))
 
 
-@app.route('/facility/<id>/events')
+@app.route('/facility/<int:id>/events')
 def events(id):
     activities = request.args.getlist('activity')
     days = default_arg(request.args.getlist('days'), 14)
-
     results = get_events(id, activities, days)
     return render_template('events.html', data=results, facility=id, activity=activities, days=days, facilityname=get_location_name(id))
 
 
-
-###########GENERATE ICALENDAR FILE
-
-@app.route('/facility/<id>/events.ics')
+@app.route('/facility/<int:id>/events.ics')
 def events_ical(id):
-
     activities = request.args.getlist('activity')
     days = default_arg(request.args.getlist('days'), 30)
-    
+
     cal = Calendar()
     cal.add("prodid", "-//leisurecalendar//")
     cal.add("version", "2.0")
 
     timezone = Timezone()
     timezone.add('TZID', 'Europe/London')
-    timezone.to_ical()
     cal.add_component(timezone)
 
-    results = get_events(id, activities, days)
-
-    for a in results:
+    for a in get_events(id, activities, days):
+        loc = get_location_name(a.location)
         event = Event()
-        event.add("summary", f"{a.title}")
-        event.add("dtstart", a.start)#, tzinfo=pytz.timezone("Europe/London"))
+        event.add("summary", a.title)
+        event.add("dtstart", a.start)
         event.add("dtend", a.end)
         event.add("dtstamp", datetime.datetime.now(tz=UTC))
         event.add("priority", 5)
-        event.add("description", f"{a.available}/{a.capacity}\n{clean_location(a.facility,get_location_name(a.location)['name'])}")
-        event.add("LOCATION", get_location_name(a.location)['name'])
+        event.add("description", f"{a.available}/{a.capacity}\n{clean_location(a.facility, loc['name'])}")
+        event.add("LOCATION", loc['name'])
         cal.add_component(event)
 
     response = make_response(cal.to_ical())
-    if app.debug != True: 
-        response.headers['Content-Disposition'] = "attachment; filename=activites.ics"
+    response.headers['Content-Type'] = 'text/calendar; charset=utf-8'
+    if not app.debug:
+        response.headers['Content-Disposition'] = "attachment; filename=activities.ics"
     return response
-
-
